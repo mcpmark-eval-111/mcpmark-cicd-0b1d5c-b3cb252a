@@ -1,0 +1,452 @@
+name: PR Automation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  code-quality:
+    name: code-quality
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Run ESLint
+        id: eslint
+        continue-on-error: true
+        run: |
+          set +e
+          npm run lint > eslint-output.txt 2>&1
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          echo "----- ESLint Output -----"
+          cat eslint-output.txt || true
+
+      - name: Run Prettier check
+        id: prettier
+        continue-on-error: true
+        run: |
+          set +e
+          if npm run --silent | grep -qE '^  format(:check)?'; then
+            npm run format:check > prettier-output.txt 2>&1 || npm run format -- --check > prettier-output.txt 2>&1
+          else
+            npx --yes prettier --check "**/*.{js,ts,json,md,yml,yaml}" > prettier-output.txt 2>&1
+          fi
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          echo "----- Prettier Output -----"
+          cat prettier-output.txt || true
+
+      - name: Post code quality PR comment
+        if: always() && github.event.pull_request.number != ''
+        uses: actions/github-script@v7
+        env:
+          ESLINT_EXIT: ${{ steps.eslint.outputs.exit_code }}
+          PRETTIER_EXIT: ${{ steps.prettier.outputs.exit_code }}
+        with:
+          script: |
+            const fs = require('fs');
+            const eslintExit = process.env.ESLINT_EXIT || 'n/a';
+            const prettierExit = process.env.PRETTIER_EXIT || 'n/a';
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8').slice(0, 4000); }
+              catch (err) { return '(no output captured)'; }
+            };
+            const eslintOut = readSafe('eslint-output.txt');
+            const prettierOut = readSafe('prettier-output.txt');
+            const eslintStatus = eslintExit === '0' ? '✅ Passed' : '❌ Failed';
+            const prettierStatus = prettierExit === '0' ? '✅ Passed' : '❌ Failed';
+            const body = [
+              '## 🧹 Code Quality Report',
+              '',
+              `- **ESLint**: ${eslintStatus} (exit code: ${eslintExit})`,
+              `- **Prettier**: ${prettierStatus} (exit code: ${prettierExit})`,
+              '',
+              '<details><summary>ESLint output</summary>',
+              '',
+              '```',
+              eslintOut,
+              '```',
+              '</details>',
+              '',
+              '<details><summary>Prettier output</summary>',
+              '',
+              '```',
+              prettierOut,
+              '```',
+              '</details>',
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body,
+            });
+
+  testing-suite:
+    name: testing-suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Run tests with coverage
+        id: tests
+        continue-on-error: true
+        run: |
+          set +e
+          if npm run --silent | grep -qE '^  test:coverage'; then
+            npm run test:coverage > test-output.txt 2>&1
+          else
+            npm test -- --coverage > test-output.txt 2>&1 || npm test > test-output.txt 2>&1
+          fi
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          echo "----- Test Output -----"
+          cat test-output.txt || true
+
+      - name: Summarize coverage
+        id: coverage
+        if: always()
+        run: |
+          set +e
+          summary="No coverage summary available."
+          if [ -f coverage/coverage-summary.json ]; then
+            summary=$(node -e "const c=require('./coverage/coverage-summary.json').total||{};const f=k=>c[k]?c[k].pct+'%':'n/a';console.log('Lines: '+f('lines')+', Statements: '+f('statements')+', Functions: '+f('functions')+', Branches: '+f('branches'));")
+          elif [ -f coverage/lcov.info ]; then
+            summary="lcov.info generated (see artifacts)"
+          fi
+          {
+            echo "summary<<EOF_COV"
+            echo "$summary"
+            echo "EOF_COV"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-coverage
+          path: |
+            coverage/
+            test-output.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Post test coverage PR comment
+        if: always() && github.event.pull_request.number != ''
+        uses: actions/github-script@v7
+        env:
+          TEST_EXIT: ${{ steps.tests.outputs.exit_code }}
+          COV_SUMMARY: ${{ steps.coverage.outputs.summary }}
+        with:
+          script: |
+            const fs = require('fs');
+            const testExit = process.env.TEST_EXIT || 'n/a';
+            const covSummary = process.env.COV_SUMMARY || 'No coverage summary available.';
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8').slice(-4000); }
+              catch (err) { return '(no output captured)'; }
+            };
+            const testOut = readSafe('test-output.txt');
+            const status = testExit === '0' ? '✅ Passed' : '❌ Failed';
+            const body = [
+              '## 🧪 Test Coverage Report',
+              '',
+              `- **Test suite**: ${status} (exit code: ${testExit})`,
+              `- **Coverage**: ${covSummary}`,
+              '',
+              '<details><summary>Test output (tail)</summary>',
+              '',
+              '```',
+              testOut,
+              '```',
+              '</details>',
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body,
+            });
+
+  security-scan:
+    name: security-scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Run npm audit (dependency vulnerabilities)
+        id: audit
+        continue-on-error: true
+        run: |
+          set +e
+          npm audit --audit-level=low --json > npm-audit.json 2>/dev/null
+          audit_exit=$?
+          npm audit --audit-level=low > npm-audit.txt 2>&1
+          echo "exit_code=$audit_exit" >> "$GITHUB_OUTPUT"
+          if [ -f npm-audit.json ]; then
+            vuln_total=$(node -e "try{const a=require('./npm-audit.json');const v=(a.metadata&&a.metadata.vulnerabilities)||{};const sum=Object.values(v).reduce((s,n)=>s+(typeof n==='number'?n:0),0);console.log(sum)}catch(e){console.log('unknown')}")
+          else
+            vuln_total="unknown"
+          fi
+          echo "vuln_total=$vuln_total" >> "$GITHUB_OUTPUT"
+
+      - name: Scan for secrets in code changes
+        id: secrets
+        continue-on-error: true
+        run: |
+          set +e
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          echo "Comparing $base...$head" > secrets-scan.txt
+          if [ -n "$base" ] && [ -n "$head" ]; then
+            git diff "$base" "$head" -- . > diff.txt 2>/dev/null || git diff origin/main HEAD > diff.txt 2>/dev/null || true
+          else
+            git diff origin/main HEAD > diff.txt 2>/dev/null || true
+          fi
+          patterns='(AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|ghs_[A-Za-z0-9]{36}|xox[abpr]-[A-Za-z0-9-]{10,}|-----BEGIN (RSA|EC|DSA|OPENSSH|PRIVATE) PRIVATE KEY-----|password\s*[:=]\s*["'\''][^"'\'' ]{6,}["'\'']|api[_-]?key\s*[:=]\s*["'\''][^"'\'' ]{6,}["'\''])'
+          matches=$(grep -E -n "$patterns" diff.txt 2>/dev/null | head -50)
+          if [ -z "$matches" ]; then
+            echo "No suspicious secret patterns detected in PR diff." >> secrets-scan.txt
+            echo "found=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "Potential secrets detected:" >> secrets-scan.txt
+            echo "$matches" >> secrets-scan.txt
+            echo "found=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Post security scan PR comment
+        if: always() && github.event.pull_request.number != ''
+        uses: actions/github-script@v7
+        env:
+          AUDIT_EXIT: ${{ steps.audit.outputs.exit_code }}
+          VULN_TOTAL: ${{ steps.audit.outputs.vuln_total }}
+          SECRETS_FOUND: ${{ steps.secrets.outputs.found }}
+        with:
+          script: |
+            const fs = require('fs');
+            const auditExit = process.env.AUDIT_EXIT || 'n/a';
+            const vulnTotal = process.env.VULN_TOTAL || 'unknown';
+            const secretsFound = process.env.SECRETS_FOUND || '0';
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8').slice(0, 4000); }
+              catch (err) { return '(no output captured)'; }
+            };
+            const auditOut = readSafe('npm-audit.txt');
+            const secretsOut = readSafe('secrets-scan.txt');
+            const auditStatus = auditExit === '0' ? '✅ Clean' : '⚠️ Issues detected';
+            const secretsStatus = secretsFound === '0' ? '✅ No secrets detected' : '🚨 Potential secrets detected';
+            const body = [
+              '## 🔐 Security Scan Report',
+              '',
+              '### Dependencies',
+              `- **npm audit (Dependencies)**: ${auditStatus}`,
+              `- **Vulnerabilities found**: ${vulnTotal}`,
+              '',
+              '### Secret Scanning',
+              `- **Status**: ${secretsStatus}`,
+              '',
+              '<details><summary>npm audit output</summary>',
+              '',
+              '```',
+              auditOut,
+              '```',
+              '</details>',
+              '',
+              '<details><summary>Secret scan output</summary>',
+              '',
+              '```',
+              secretsOut,
+              '```',
+              '</details>',
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body,
+            });
+
+  build-validation:
+    name: build-validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci || npm install
+
+      - name: Build application
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          if npm run --silent | grep -qE '^  build'; then
+            npm run build > build-output.txt 2>&1
+            echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          else
+            echo "No build script defined; performing syntax validation via 'node --check' on src/." > build-output.txt
+            find src -type f -name "*.js" -print0 2>/dev/null | xargs -0 -I{} node --check "{}" >> build-output.txt 2>&1
+            echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          fi
+          echo "----- Build Output -----"
+          cat build-output.txt || true
+
+      - name: Validate endpoints
+        id: endpoints
+        continue-on-error: true
+        run: |
+          set +e
+          echo "Starting application for endpoint validation..." > endpoint-output.txt
+          # Try to start the server in the background
+          (npm start > server.log 2>&1 &) || true
+          SERVER_PID=$!
+          sleep 6
+          status_summary="No endpoints validated"
+          endpoints=("/" "/health" "/api" "/api/health" "/status")
+          ok_count=0
+          checked=0
+          for ep in "${endpoints[@]}"; do
+            for port in 3000 8080 8000 5000; do
+              code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 "http://localhost:${port}${ep}" 2>/dev/null || echo "000")
+              if [ "$code" != "000" ]; then
+                checked=$((checked+1))
+                echo "GET http://localhost:${port}${ep} -> $code" >> endpoint-output.txt
+                if [ "$code" = "200" ] || [ "$code" = "204" ] || [ "$code" = "301" ] || [ "$code" = "302" ]; then
+                  ok_count=$((ok_count+1))
+                fi
+                break
+              fi
+            done
+          done
+          if [ "$checked" -eq 0 ]; then
+            echo "Could not reach a running server on common ports; recording as informational." >> endpoint-output.txt
+            status_summary="No reachable server (informational)"
+            echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          else
+            status_summary="${ok_count}/${checked} endpoints responded successfully"
+            echo "exit_code=0" >> "$GITHUB_OUTPUT"
+          fi
+          echo "summary=$status_summary" >> "$GITHUB_OUTPUT"
+          # Cleanup
+          pkill -f "node" 2>/dev/null || true
+
+      - name: Create deployment preview artifact
+        if: always()
+        run: |
+          mkdir -p deploy-preview
+          cp -r build dist out 2>/dev/null || true
+          cp build-output.txt deploy-preview/ 2>/dev/null || true
+          cp endpoint-output.txt deploy-preview/ 2>/dev/null || true
+          # Always create a manifest so artifact upload has content
+          cat > deploy-preview/manifest.json <<EOF
+          {
+            "pr": "${{ github.event.pull_request.number }}",
+            "sha": "${{ github.event.pull_request.head.sha }}",
+            "ref": "${{ github.event.pull_request.head.ref }}",
+            "build_exit": "${{ steps.build.outputs.exit_code }}",
+            "endpoints_summary": "${{ steps.endpoints.outputs.summary }}"
+          }
+          EOF
+
+      - name: Upload deployment preview artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-preview
+          path: deploy-preview/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Post build status PR comment
+        if: always() && github.event.pull_request.number != ''
+        uses: actions/github-script@v7
+        env:
+          BUILD_EXIT: ${{ steps.build.outputs.exit_code }}
+          ENDPOINT_SUMMARY: ${{ steps.endpoints.outputs.summary }}
+        with:
+          script: |
+            const fs = require('fs');
+            const buildExit = process.env.BUILD_EXIT || 'n/a';
+            const endpointSummary = process.env.ENDPOINT_SUMMARY || 'n/a';
+            const readSafe = (p) => {
+              try { return fs.readFileSync(p, 'utf8').slice(0, 4000); }
+              catch (err) { return '(no output captured)'; }
+            };
+            const buildOut = readSafe('build-output.txt');
+            const endpointOut = readSafe('endpoint-output.txt');
+            const buildStatus = buildExit === '0' ? '✅ Passed' : '❌ Failed';
+            const body = [
+              '## 🏗️ Build Validation',
+              '',
+              `- **Build**: ${buildStatus} (exit code: ${buildExit})`,
+              `- **Endpoint validation**: ${endpointSummary}`,
+              '- **Deployment preview**: artifact \`deployment-preview\` uploaded',
+              '',
+              '<details><summary>Build output</summary>',
+              '',
+              '```',
+              buildOut,
+              '```',
+              '</details>',
+              '',
+              '<details><summary>Endpoint output</summary>',
+              '',
+              '```',
+              endpointOut,
+              '```',
+              '</details>',
+            ].join('
+');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body,
+            });
